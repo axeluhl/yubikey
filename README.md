@@ -88,8 +88,9 @@ yubi-check wo<Tab>         → yubi-check work
 
 Credential-name completion reads the local store, honoring `YUBIKEY_STORE` and
 `yubi-key --store DIRECTORY`. It does not prompt for a PIN or contact the key.
-It suggests the original names for `check`, `show`, `delete`, `forget`, and
-`yubi-check`, quoting spaces and shell metacharacters when inserting a match.
+It suggests the original names for `check`, `show`, `delete`, `forget`,
+`set-display-name`, and `yubi-check`, quoting spaces and shell metacharacters
+when inserting a match. It also completes `create NAME --display-name`.
 For example, after creating `"Axel's Test / Laptop 🔑"`, type `yubi-check Ax`
 and press Tab to insert that name as one shell argument.
 The `--store` option completes directories; `--device` completes `/dev/hidraw*`
@@ -145,11 +146,45 @@ must be nonempty and contain no control characters, such as tabs or newlines.
 Its escaped filename component can occupy up to 251 bytes, leaving room for the
 `key-` prefix within Linux's usual 255-byte filename limit.
 
+### Display names on the device
+
+A credential has two separate text fields:
+
+- **User name** (`user.name`): the name you give `create`, such as `Work key`.
+- **Display name** (`user.displayName`): an optional label, such as your full name.
+
+`fido2-token` prints the second field in the `on-device RP_ID` listing. With the
+basic `create NAME` command it is unset, so the listing shows `(null)`. This is
+metadata and has no effect on authentication.
+
+To supply a display name, or update one later:
+
+```bash
+yubi-key create "Work key" --display-name "Axel Uhl"
+yubi-key set-display-name "Work key" "Dr. Axel Uhl"
+yubi-key on-device 'bash-yubikey:Work key'
+```
+
+The display-name update preserves the local name, directory, application ID,
+and key pair. It requires credential-update support on the authenticator, which
+is available on the YubiKey 5C NFC with firmware 5.7 used for this project.
+
+The supported `fido2-cred` version cannot set this field during creation, so the
+optional flag performs a **second operation** through `fido2-token -Sc`. Expect
+a second PIN prompt after enrollment. Updating metadata itself requires the PIN,
+but not a touch. If the update fails, the enrolled credential and its local
+record are retained; retry with `set-display-name` rather than creating it again.
+
+Records created before display-name support lack a saved user ID. For those,
+`set-display-name` first reads the ID from the device (one additional PIN prompt)
+and saves it for subsequent updates. You do not need to recreate the credential.
+
 ## Commands
 
 | Command | What it does |
 | --- | --- |
-| `yubi-key create NAME` | Create a resident credential and save its public record. |
+| `yubi-key create NAME [--display-name TEXT]` | Create a resident credential, optionally with a display name. |
+| `yubi-key set-display-name NAME TEXT` | Set the display name on an existing credential. |
 | `yubi-check NAME` | Authenticate with PIN and touch; return 0 or 1. |
 | `yubi-key list` | List the names in your local store. |
 | `yubi-key show NAME` | Print a credential ID and public key. |
@@ -171,6 +206,8 @@ yubikey/
     name             # work
     cred             # credential ID, then PEM public key
     rp-id            # bash-yubikey:work
+    user-id          # opaque user identifier (base64; not a private key)
+    display-name     # optional: last display name set by these scripts
   key-Axel's Test %2F Laptop 🔑/
     name             # Axel's Test / Laptop 🔑
     cred

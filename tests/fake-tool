@@ -36,6 +36,7 @@ make_credential() {
     dir=$(device_record "$rp")
     mkdir -p "$dir"
     printf '%s\n' "$name" > "$dir/name"
+    printf '%s\n' "$user_id" > "$dir/user-id"
     openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 \
         -out "$dir/private.pem" 2>/dev/null
     openssl pkey -in "$dir/private.pem" -pubout -outform DER -out "$dir/public.der"
@@ -124,9 +125,42 @@ case $tool in
                     if [[ $mode == many-devices ]]; then
                         printf '/dev/other-key: vendor=0x1050, product=0x0407 (Second authenticator)\n'
                     fi
+                elif [[ $2 == -k ]]; then
+                    dir=$(device_record "$3")
+                    [[ -f $dir/id ]] || exit 1
+                    display_name='(null)'
+                    if [[ -f $dir/display-name ]]; then display_name=$(cat "$dir/display-name"); fi
+                    if [[ $mode == list-decoy ]]; then
+                        printf '00: ZGVjb3k= Somebody Else ZGVjb3ktdXNlcg== es256 uvreq\n'
+                    fi
+                    printf '01: %s %s %s es256 uvreq\n' "$(cat "$dir/id")" "$display_name" "$(cat "$dir/user-id")"
                 else
-                    printf '00: example example.bash-yubikey.invalid\n'
+                    printf '00: example bash-yubikey:example\n'
                 fi ;;
+            -Sc)
+                [[ $mode != update-fails ]] || exit 7
+                shift
+                id= user_id= name= display_name=
+                while (( $# > 1 )); do
+                    case $1 in
+                        -i) id=$2 ;;
+                        -k) user_id=$2 ;;
+                        -n) name=$2 ;;
+                        -p) display_name=$2 ;;
+                        *) exit 1 ;;
+                    esac
+                    shift 2
+                done
+                for id_file in "$FAKE_STATE/device/"*/id; do
+                    if [[ $(cat "$id_file") == "$id" ]]; then
+                        dir=${id_file%/id}
+                        [[ $(cat "$dir/user-id") == "$user_id" ]] || exit 1
+                        printf '%s\n' "$name" > "$dir/name"
+                        printf '%s\n' "$display_name" > "$dir/display-name"
+                        exit 0
+                    fi
+                done
+                exit 1 ;;
             -D)
                 [[ $mode != delete-fails ]] || exit 7
                 for id_file in "$FAKE_STATE/device/"*/id; do

@@ -25,7 +25,10 @@ usage() {
     cat <<'EOF'
 Usage: yubi-key [--device PATH] [--store DIRECTORY] COMMAND [ARGUMENTS]
 
-  create NAME        Create a resident credential; save its public record.
+  create NAME [--display-name TEXT]
+                     Create a resident credential; optionally set its display name.
+  set-display-name NAME TEXT
+                     Set the display name of an existing resident credential.
   check NAME         Require PIN + touch; exit 0 if verified, otherwise 1.
   list               List locally registered names (no device needed).
   show NAME          Print the credential ID and PEM public key.
@@ -120,10 +123,11 @@ random_value() {
 }
 
 create_key() {
-    local name=$1 rp challenge user_id raw verified
+    local name=$1 display_name=${2-} rp challenge user_id raw verified
     local -a lines=()
     valid_name "$name"
     need fido2-cred openssl mktemp
+    if (( $# == 2 )); then valid_name "$display_name"; need fido2-token; fi
     lock_store
     locate_record "$name"
     [[ ! -e $record && ! -L $record ]] || die "Name '$name' already exists."
@@ -152,9 +156,65 @@ create_key() {
     printf '%s\n' "$verified" > "$staging/cred"
     printf '%s\n' "$rp" > "$staging/rp-id"
     printf '%s\n' "$name" > "$staging/name"
+    printf '%s\n' "$user_id" > "$staging/user-id"
     mv -T -- "$staging" "$record"
     staging=
     note "Created '$name'; public record: $record"
+    if (( $# == 2 )); then update_display_name "$name" "$display_name"; fi
+}
+
+# Earlier records do not contain user-id. Recover it from device enumeration,
+# matching the exact credential ID; display names can contain spaces, so read
+# the fixed fields from the ends of each line rather than splitting the name.
+read_user_id() {
+    local listing line index id rest tail found=
+    if [[ -f $record/user-id && ! -L $record/user-id ]]; then
+        IFS= read -r user_id < "$record/user-id" || die 'Invalid stored user ID.'
+    elif [[ -e $record/user-id || -L $record/user-id ]]; then
+        die 'Invalid user-id file.'
+    else
+        note 'Reading the user ID from the key; enter the PIN when prompted.'
+        listing=$(fido2-token -L -k "$rp" "$device") || die 'Could not read the credential user ID.'
+        while IFS= read -r line; do
+            IFS=' ' read -r index id rest <<< "$line"
+            [[ $id == "$credential_id" ]] || continue
+            [[ -z $found ]] || die 'Device returned the credential ID more than once.'
+            tail=${rest% *}       # remove protection policy
+            tail=${tail% *}       # remove algorithm
+            user_id=${tail##* }   # preceding field is the base64 user ID
+            found=yes
+        done < <(printf '%s\n' "$listing")
+        [[ -n $found ]] || die 'Credential not found on the selected key.'
+    fi
+    [[ $user_id =~ ^[A-Za-z0-9+/]+={0,2}$ ]] || die 'Invalid credential user ID.'
+}
+
+update_display_name() {
+    local name=$1 display_name=$2 user_id
+    load_record "$name"
+    read_user_id
+    staging=$(mktemp -d "$record/.metadata.XXXXXXXX")
+    printf '%s\n' "$display_name" > "$staging/display-name"
+    printf '%s\n' "$user_id" > "$staging/user-id"
+    note 'Setting the display name on the device; enter the PIN when prompted.'
+    fido2-token -Sc -i "$credential_id" -k "$user_id" -n "$name" -p "$display_name" "$device" ||
+        die "Display-name update failed. The credential is still registered; retry with set-display-name."
+    mv -fT -- "$staging/user-id" "$record/user-id"
+    mv -fT -- "$staging/display-name" "$record/display-name"
+    rmdir -- "$staging"
+    staging=
+    note "Display name for '$name' set to '$display_name'."
+}
+
+set_display_name() {
+    local name=$1 display_name=$2
+    valid_name "$name"
+    valid_name "$display_name"
+    need fido2-token mktemp
+    lock_store
+    select_device
+    require_tty
+    update_display_name "$name" "$display_name"
 }
 
 check_key() {
@@ -207,7 +267,11 @@ forget_key() {
 }
 
 remove_record() {
+    local file
     rm -- "$record/cred" "$record/rp-id" "$record/name"
+    for file in user-id display-name; do
+        if [[ -e $record/$file || -L $record/$file ]]; then rm -- "$record/$file"; fi
+    done
     rmdir -- "$record"
 }
 
@@ -253,10 +317,20 @@ done
 command=${1:-help}
 if (( $# )); then shift; fi
 case $command in
-    create|check|show|delete|forget)
+    create)
+        if (( $# == 1 )); then
+            create_key "$1"
+        elif (( $# == 3 )) && [[ $2 == --display-name ]]; then
+            create_key "$1" "$3"
+        else
+            die 'Usage: yubi-key create NAME [--display-name TEXT]'
+        fi ;;
+    set-display-name)
+        (( $# == 2 )) || die 'Usage: yubi-key set-display-name NAME TEXT'
+        set_display_name "$1" "$2" ;;
+    check|show|delete|forget)
         (( $# == 1 )) || die "Usage: yubi-key $command NAME"
         case $command in
-            create) create_key "$1" ;;
             check) check_key "$1" ;;
             show) load_record "$1"; cat -- "$record/cred" ;;
             delete) delete_key "$1" ;;

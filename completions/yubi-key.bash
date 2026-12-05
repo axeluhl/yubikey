@@ -114,12 +114,14 @@ _yubi_key_complete() {
             mapfile -t COMPREPLY < <(compgen -W '--device --store --help' -- "$cur")
         else
             mapfile -t COMPREPLY < <(compgen -W \
-                'create check list show delete forget devices on-device help' -- "$cur")
+                'create set-display-name check list show delete forget devices on-device help' -- "$cur")
         fi
     elif (( positional == 0 )); then
         case $command in
-            check|show|delete|forget) _yubi_key_complete_names "$store" "$cur" "$quote_context" ;;
+            check|show|delete|forget|set-display-name) _yubi_key_complete_names "$store" "$cur" "$quote_context" ;;
         esac
+    elif [[ $command == create && $positional == 1 ]]; then
+        mapfile -t COMPREPLY < <(compgen -W '--display-name' -- "$cur")
     fi
     return 0
 }

@@ -45,6 +45,9 @@ expect 1 'missing name' yubi-check missing
 expect 1 'empty name rejected' yubi-key create ''
 expect 1 'newline in name rejected' yubi-key create $'bad\nname'
 expect 1 'tab in name rejected' yubi-key create $'bad\tname'
+expect 1 'missing display-name value rejected' yubi-key create example --display-name
+expect 1 'empty display-name value rejected' yubi-key create example --display-name ''
+expect 1 'newline in display name rejected' yubi-key create example --display-name $'Axel\nUhl'
 expect 1 'bad option rejected' yubi-key --unknown
 expect 1 'no connected device' env FAKE_MODE=no-device yubi-key create absent
 expect 1 'ambiguous device selection' env FAKE_MODE=many-devices yubi-key create ambiguous
@@ -52,7 +55,7 @@ expect 1 'ambiguous device selection' env FAKE_MODE=many-devices yubi-key create
 expect 0 'resident creation with real self-attestation verification' yubi-key create example
 example_record=$YUBIKEY_STORE/key-example
 other_record=$YUBIKEY_STORE/key-other
-[[ -f $example_record/cred && -f $example_record/rp-id && -f $example_record/name ]]
+[[ -f $example_record/cred && -f $example_record/rp-id && -f $example_record/name && -f $example_record/user-id ]]
 [[ $(stat -c %a "$example_record") == 700 ]]
 [[ $(stat -c %a "$example_record/cred") == 600 ]]
 grep -qx 'fido2-cred -M -v -r -c 3 /dev/fake-key' "$FAKE_STATE/calls"
@@ -126,6 +129,39 @@ expect 0 'shell metacharacters are kept as literal name data' yubi-key create "$
 expect 0 'literal metacharacter name authenticates' yubi-check "$literal_name"
 [[ ! -e $scratch/executed ]]
 
+expect 0 'creation with a separate display name' yubi-key create display-test --display-name 'Axel Uhl'
+display_record=$YUBIKEY_STORE/key-display-test
+[[ $(cat "$display_record/display-name") == 'Axel Uhl' ]]
+[[ $(cat "$(device_record display-test)/display-name") == 'Axel Uhl' ]]
+[[ $(cat "$(device_record display-test)/name") == display-test ]]
+cp "$display_record/cred" "$scratch/display.cred"
+expect 0 'credential still authenticates after metadata update' yubi-check display-test
+expect 0 'set a display name on an existing credential' yubi-key set-display-name display-test 'Dr. Axel Uhl'
+[[ $(cat "$display_record/display-name") == 'Dr. Axel Uhl' ]]
+cmp "$scratch/display.cred" "$display_record/cred"
+expect 0 'device listing shows the display name' yubi-key on-device bash-yubikey:display-test
+grep -Fq ' Dr. Axel Uhl ' "$scratch/stdout"
+expect 1 'failed metadata update preserves previous local value' env FAKE_MODE=update-fails \
+    yubi-key set-display-name display-test 'Failed update'
+[[ $(cat "$display_record/display-name") == 'Dr. Axel Uhl' ]]
+[[ $(cat "$(device_record display-test)/display-name") == 'Dr. Axel Uhl' ]]
+[[ -z $(find "$display_record" -maxdepth 1 -name '.metadata.*' -print -quit) ]]
+
+# Recover a pre-feature record's user ID, even with a different credential first
+# in the enumeration and spaces in the current display name.
+rm "$display_record/user-id"
+expect 0 'recover older user metadata by exact credential ID' env FAKE_MODE=list-decoy \
+    yubi-key set-display-name display-test 'Recovered display name'
+cmp "$display_record/user-id" "$(device_record display-test)/user-id"
+expect 0 'recovered credential still authenticates' yubi-check display-test
+expect 1 'failed creation metadata step retains enrolled credential' env FAKE_MODE=update-fails \
+    yubi-key create pending-display --display-name 'Axel Uhl'
+[[ -f $YUBIKEY_STORE/key-pending-display/cred && ! -e $YUBIKEY_STORE/key-pending-display/display-name ]]
+expect 0 'credential from partial setup remains usable' yubi-check pending-display
+expect 0 'retry the failed metadata step without re-enrollment' yubi-key set-display-name pending-display 'Axel Uhl'
+expect 0 'delete a credential with optional metadata files' yubi-key delete display-test
+[[ ! -e $display_record ]]
+
 for edge_name in . .. '-option' '  padded name  ' 'back\slash'; do
     expect 0 "create literal name: $edge_name" yubi-key create "$edge_name"
     expect 0 "check literal name: $edge_name" yubi-check "$edge_name"
@@ -133,6 +169,12 @@ for edge_name in . .. '-option' '  padded name  ' 'back\slash'; do
 done
 
 source "$root/completions/yubi-key.bash"
+COMP_WORDS=(yubi-key create New --dis); COMP_CWORD=3
+_yubi_key_complete
+expect 0 'complete create display-name option' test "${COMPREPLY[0]}" = --display-name
+COMP_WORDS=(yubi-key set-display-name pend); COMP_CWORD=2
+_yubi_key_complete
+expect 0 'complete existing name for display-name update' test "${COMPREPLY[0]}" = pending-display
 COMP_WORDS=(yubi-key check Ax); COMP_CWORD=2
 _yubi_key_complete
 expect 0 'completion returns one entire friendly name' test "${#COMPREPLY[@]}" -eq 1
