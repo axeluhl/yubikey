@@ -15,7 +15,8 @@ Everything runs locally, with no network service or Python environment to set up
 
 ## Features
 
-- **Named credentials:** create, list, inspect, check, and delete them by name.
+- **Human-friendly names:** create, list, inspect, check, and delete credentials
+  using names with spaces, punctuation, and Unicode.
 - **Stored on your YubiKey:** every credential is resident (discoverable), so it
   also appears in Yubico Authenticator's Passkeys view.
 - **PIN and touch for authentication:** both are requested and checked in the
@@ -87,6 +88,10 @@ yubi-check wo<Tab>         → yubi-check work
 
 Credential-name completion reads the local store, honoring `YUBIKEY_STORE` and
 `yubi-key --store DIRECTORY`. It does not prompt for a PIN or contact the key.
+It suggests the original names for `check`, `show`, `delete`, `forget`, and
+`yubi-check`, quoting spaces and shell metacharacters when inserting a match.
+For example, after creating `"Axel's Test / Laptop 🔑"`, type `yubi-check Ax`
+and press Tab to insert that name as one shell argument.
 The `--store` option completes directories; `--device` completes `/dev/hidraw*`
 device paths.
 
@@ -123,8 +128,22 @@ nothing to standard output; prompts and diagnostics use the terminal/standard
 error. Errors, missing credentials/devices, failed verification, and interrupted
 operations return **1**. There is no automatic retry of a failed PIN.
 
-Names contain 1–48 lowercase letters, digits or hyphens and start/end with a
-letter or digit. Creating an existing local name fails rather than replacing it.
+### Friendly names
+
+Names may contain spaces, punctuation (including `/`), and Unicode. Quote them
+as ordinary shell arguments:
+
+```bash
+yubi-key create "Axel's Test / Laptop 🔑"
+yubi-check "Axel's Test / Laptop 🔑"
+yubi-key show "Axel's Test / Laptop 🔑"
+```
+
+Names are case-sensitive and kept exactly as entered, including leading/trailing
+spaces. Creating an existing local name fails rather than replacing it. A name
+must be nonempty and contain no control characters, such as tabs or newlines.
+Its escaped filename component can occupy up to 251 bytes, leaving room for the
+`key-` prefix within Linux's usual 255-byte filename limit.
 
 ## Commands
 
@@ -148,19 +167,26 @@ The default public-record directory is
 ```text
 yubikey/
   .lock              # serializes local changes
-  laptop/
+  key-work/
+    name             # work
     cred             # credential ID, then PEM public key
-    rp-id            # laptop.bash-yubikey.invalid
-  work/
+    rp-id            # bash-yubikey:work
+  key-Axel's Test %2F Laptop 🔑/
+    name             # Axel's Test / Laptop 🔑
     cred
     rp-id
 ```
 
+Directory names stay human-readable: only `/` becomes `%2F` and `%` becomes
+`%25`. Spaces, quotes, and Unicode remain readable. The `key-` prefix makes names
+such as `.` and `..` ordinary directories. Each directory also contains a plain
+`name` file with the exact original name.
+
 The private credential stays bound to the YubiKey. Each name consumes one
 resident-credential slot and appears in Yubico Authenticator under its name and
-the application identifier `<name>.bash-yubikey.invalid`. This identifier is
-called the **relying-party ID**; it is a local namespace, not a website that the
-scripts contact. No network access is needed.
+the application identifier `bash-yubikey:<name>`. This identifier is called the
+**relying-party ID**. It is a readable local namespace, not a browser domain or
+a website that the scripts contact. No network access is needed.
 
 You can copy a named record directory to another computer to trust the same
 credential there. The public records contain no private keys or PINs, but their
@@ -185,16 +211,20 @@ zero or several devices is an error. USB device paths can change after repluggin
 ```bash
 yubi-key list                       # local names; no key/PIN needed
 yubi-key on-device                  # all resident relying parties; asks for PIN
-yubi-key on-device work.bash-yubikey.invalid
+yubi-key on-device 'bash-yubikey:work'
 
 yubi-key delete work                # remove credential from key AND local store
-yubi-key forget laptop              # remove ONLY its local trust record
+yubi-key forget "Axel's Test / Laptop 🔑"  # remove ONLY its local trust record
 ```
 
 `delete` first performs the same PIN-and-touch authentication as `check`. The
 subsequent device-management command asks for the PIN **a second time**. If that
 command fails, the local record is retained. `forget` needs no connected key.
 Neither removal command asks for a separate confirmation.
+
+If you already deleted a passkey in Yubico Authenticator, use `forget NAME` to
+clean up its local record. You can also remove its corresponding `key-...`
+directory manually; the readable name makes it easy to identify.
 
 Device listing/management is distinct from authentication: reading public files
 does not need a PIN or touch; device enumeration of credentials needs a PIN, but

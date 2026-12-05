@@ -10,6 +10,14 @@ printf '\n' >> "$FAKE_STATE/calls"
 encode() { openssl base64 -A -in "$1"; printf '\n'; }
 decode() { printf '%s' "$1" | openssl base64 -d -A; }
 
+# The simulated device indexes arbitrary application IDs independently of the
+# real tool's human-readable directory layout.
+device_record() {
+    local digest
+    digest=$(printf '%s' "$1" | sha256sum)
+    printf '%s/device/%s' "$FAKE_STATE" "${digest%% *}"
+}
+
 wrap_authdata() {
     # Both fixture structures are shorter than 256 bytes.
     local size
@@ -25,8 +33,9 @@ make_credential() {
     IFS= read -r rp
     IFS= read -r name
     IFS= read -r user_id
-    dir=$FAKE_STATE/device/$rp
+    dir=$(device_record "$rp")
     mkdir -p "$dir"
+    printf '%s\n' "$name" > "$dir/name"
     openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 \
         -out "$dir/private.pem" 2>/dev/null
     openssl pkey -in "$dir/private.pem" -pubout -outform DER -out "$dir/public.der"
@@ -61,7 +70,7 @@ get_assertion() {
     IFS= read -r rp
     IFS= read -r id
     printf '%s\n' "$challenge" >> "$FAKE_STATE/challenges"
-    dir=$FAKE_STATE/device/$rp
+    dir=$(device_record "$rp")
     [[ -f $dir/id && $(cat "$dir/id") == "$id" ]] || exit 1
     if [[ $mode == replay ]]; then cat "$FAKE_STATE/last.assertion"; return; fi
     signing_key=$dir/private.pem

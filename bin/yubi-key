@@ -35,7 +35,8 @@ Usage: yubi-key [--device PATH] [--store DIRECTORY] COMMAND [ARGUMENTS]
   on-device [RP_ID]  List resident relying parties, or credentials for RP_ID.
   help               Show this help.
 
-Names: 1–48 lowercase letters, digits or hyphens; start/end with a letter/digit.
+Names may contain spaces, punctuation, and Unicode; quote them in your shell.
+Names must be nonempty and contain no control characters (including newlines).
 Creation uses the default es256 algorithm, resident storage and credProtect=3.
 The existing FIDO2 PIN is entered directly into libfido2's terminal prompt.
 
@@ -53,8 +54,19 @@ need() {
 }
 
 valid_name() {
-    [[ $1 =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ && ${#1} -le 48 ]] ||
-        die 'Use a name of 1–48 lowercase letters/digits/hyphens, starting and ending with a letter/digit.'
+    [[ -n $1 && ! $1 =~ [[:cntrl:]] ]] ||
+        die 'Use a nonempty name without control characters (including tabs and newlines).'
+}
+
+locate_record() {
+    local name=$1
+    valid_name "$name"
+    # Keep legal filename characters readable. Escape % first so literal %2F
+    # and an actual slash stay distinct; key- makes . and .. ordinary names.
+    record_id=${name//%/%25}
+    record_id=${record_id//\//%2F}
+    (( ${#record_id} <= 251 )) || die 'Name is too long for a filename (maximum 251 bytes after escaping).'
+    record=$store/key-$record_id
 }
 
 require_tty() {
@@ -88,13 +100,14 @@ lock_store() {
 }
 
 load_record() {
-    local name=$1 file
-    valid_name "$name"
-    record=$store/$name
+    local name=$1 file saved_name
+    locate_record "$name"
     [[ -d $record && ! -L $record ]] || die "No local record for '$name'."
-    for file in cred rp-id; do
+    for file in cred rp-id name; do
         [[ -f $record/$file && ! -L $record/$file ]] || die "Invalid record: $record/$file"
     done
+    IFS= read -r saved_name < "$record/name" || die "Invalid name in '$record'."
+    [[ $saved_name == "$name" ]] || die "Stored name does not match '$name'."
     rp=$(cat -- "$record/rp-id")
     [[ -n $rp && $rp != *$'\n'* && $rp != *$'\r'* ]] || die 'Invalid relying-party ID.'
     IFS= read -r credential_id < "$record/cred" || die 'Missing credential ID.'
@@ -112,11 +125,13 @@ create_key() {
     valid_name "$name"
     need fido2-cred openssl mktemp
     lock_store
-    [[ ! -e $store/$name && ! -L $store/$name ]] || die "Name '$name' already exists."
+    locate_record "$name"
+    [[ ! -e $record && ! -L $record ]] || die "Name '$name' already exists."
     select_device
     require_tty
 
-    rp=$name.bash-yubikey.invalid
+    # This is a local application namespace, not a browser's domain name.
+    rp=bash-yubikey:$name
     challenge=$(random_value)
     user_id=$(random_value)
     # Prepare the destination before allocating a slot on the device.
@@ -136,9 +151,10 @@ create_key() {
     # Never use libfido2's -o: older versions do not truncate existing files.
     printf '%s\n' "$verified" > "$staging/cred"
     printf '%s\n' "$rp" > "$staging/rp-id"
-    mv -T -- "$staging" "$store/$name"
+    printf '%s\n' "$name" > "$staging/name"
+    mv -T -- "$staging" "$record"
     staging=
-    note "Created '$name'; public record: $store/$name"
+    note "Created '$name'; public record: $record"
 }
 
 check_key() {
@@ -177,8 +193,7 @@ delete_key() {
     note 'Deleting the device credential; libfido2 will ask for the PIN again.'
     fido2-token -D -i "$credential_id" "$device" ||
         die 'Device deletion failed; the local public record has been kept.'
-    rm -- "$record/cred" "$record/rp-id"
-    rmdir -- "$record"
+    remove_record
     note "Deleted '$name' from device and local store."
 }
 
@@ -187,19 +202,28 @@ forget_key() {
     valid_name "$name"
     lock_store
     load_record "$name"
-    rm -- "$record/cred" "$record/rp-id"
-    rmdir -- "$record"
+    remove_record
     note "Forgot '$name' locally; its resident credential is still on the device."
 }
 
+remove_record() {
+    rm -- "$record/cred" "$record/rp-id" "$record/name"
+    rmdir -- "$record"
+}
+
 list_keys() {
-    local path
+    local path name
+    local -a names=()
     [[ -d $store ]] || return 0
-    for path in "$store"/*; do
+    for path in "$store"/key-*; do
         if [[ -d $path && ! -L $path && -f $path/cred && -f $path/rp-id ]]; then
-            printf '%s\n' "${path##*/}"
+            [[ -f $path/name && ! -L $path/name ]] || die "Missing name in '$path'."
+            IFS= read -r name < "$path/name" || die "Invalid name in '$path'."
+            valid_name "$name"
+            names+=("$name")
         fi
     done
+    if (( ${#names[@]} )); then printf '%s\n' "${names[@]}" | sort; fi
 }
 
 on_device() {
