@@ -290,6 +290,22 @@ list_keys() {
     if (( ${#names[@]} )); then printf '%s\n' "${names[@]}" | sort; fi
 }
 
+format_device_credentials() {
+    local line display_name
+    # libfido2 prints two fixed fields before the name and three after it.
+    # Match from both ends to preserve spaces within (and around) the name.
+    local pattern='^([0-9]+: [A-Za-z0-9+/]+=* )(.*)( [A-Za-z0-9+/]*=* [^[:space:]]+ [^[:space:]]+)$'
+    while IFS= read -r line || [[ -n $line ]]; do
+        if [[ $line =~ $pattern && ${BASH_REMATCH[2]} != '(null)' ]]; then
+            display_name=${BASH_REMATCH[2]//\\/\\\\}
+            display_name=${display_name//\"/\\\"}
+            printf '%s"%s"%s\n' "${BASH_REMATCH[1]}" "$display_name" "${BASH_REMATCH[3]}"
+        else
+            printf '%s\n' "$line"
+        fi
+    done
+}
+
 on_device() {
     need fido2-token
     select_device
@@ -297,7 +313,7 @@ on_device() {
     if (( $# == 0 )); then
         fido2-token -L -r "$device"
     else
-        fido2-token -L -k "$1" "$device"
+        fido2-token -L -k "$1" "$device" | format_device_credentials
     fi
 }
 

@@ -140,7 +140,7 @@ expect 0 'set a display name on an existing credential' yubi-key set-display-nam
 [[ $(cat "$display_record/display-name") == 'Dr. Axel Uhl' ]]
 cmp "$scratch/display.cred" "$display_record/cred"
 expect 0 'device listing shows the display name' yubi-key on-device bash-yubikey:display-test
-grep -Fq ' Dr. Axel Uhl ' "$scratch/stdout"
+grep -Fq ' "Dr. Axel Uhl" ' "$scratch/stdout"
 expect 1 'failed metadata update preserves previous local value' env FAKE_MODE=update-fails \
     yubi-key set-display-name display-test 'Failed update'
 [[ $(cat "$display_record/display-name") == 'Dr. Axel Uhl' ]]

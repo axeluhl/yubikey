@@ -153,9 +153,16 @@ A credential has two separate text fields:
 - **User name** (`user.name`): the name you give `create`, such as `Work key`.
 - **Display name** (`user.displayName`): an optional label, such as your full name.
 
-`fido2-token` prints the second field in the `on-device RP_ID` listing. With the
-basic `create NAME` command it is unset, so the listing shows `(null)`. This is
-metadata and has no effect on authentication.
+The `on-device RP_ID` listing comes from `fido2-token`; the script wraps the
+display name in double quotes so spaces within it clearly belong to one field:
+
+```text
+00: <credential-id> "Axel Uhl" <user-id> es256 uvreq
+```
+
+Embedded double quotes and backslashes are escaped as `\"` and `\\`. With the
+basic `create NAME` command the display name is unset, so the listing shows
+`(null)` without quotes. This is metadata and has no effect on authentication.
 
 To supply a display name, or update one later:
 
