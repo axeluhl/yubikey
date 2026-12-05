@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+# Test-only authenticator. Verification is delegated to the real libfido2 tools.
+set -euo pipefail
+tool=${0##*/}
+mode=${FAKE_MODE:-ok}
+printf '%s' "$tool" >> "$FAKE_STATE/calls"
+printf ' %s' "$@" >> "$FAKE_STATE/calls"
+printf '\n' >> "$FAKE_STATE/calls"
+
+encode() { openssl base64 -A -in "$1"; printf '\n'; }
+decode() { printf '%s' "$1" | openssl base64 -d -A; }
+
+wrap_authdata() {
+    # Both fixture structures are shorter than 256 bytes.
+    local size
+    size=$(wc -c < "$1")
+    { printf '\x58'; printf '%b' "\\$(printf '%03o' "$size")"; cat "$1"; } |
+        openssl base64 -A
+    printf '\n'
+}
+
+make_credential() {
+    local challenge rp name user_id dir policy=3
+    IFS= read -r challenge
+    IFS= read -r rp
+    IFS= read -r name
+    IFS= read -r user_id
+    dir=$FAKE_STATE/device/$rp
+    mkdir -p "$dir"
+    openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 \
+        -out "$dir/private.pem" 2>/dev/null
+    openssl pkey -in "$dir/private.pem" -pubout -outform DER -out "$dir/public.der"
+    openssl rand -base64 32 > "$dir/id"
+    [[ $mode != bad-policy ]] || policy=2
+    {
+        printf '%s' "$rp" | openssl dgst -sha256 -binary
+        printf '\xc5\x00\x00\x00\x00' # presence, verification, credential + extension
+        head -c 16 /dev/zero               # all-zero attestation GUID
+        printf '\x00\x20'                 # 32-byte credential ID
+        decode "$(cat "$dir/id")"
+        # COSE EC2 public key: kty=2, alg=-7, crv=1, x/y coordinates.
+        printf '\xa5\x01\x02\x03\x26\x20\x01\x21\x58\x20'
+        dd if="$dir/public.der" bs=1 skip=27 count=32 status=none
+        printf '\x22\x58\x20'
+        dd if="$dir/public.der" bs=1 skip=59 count=32 status=none
+        printf '\xa1\x6bcredProtect'
+        printf '%b' "\\$(printf '%03o' "$policy")"
+    } > "$dir/authdata"
+    { cat "$dir/authdata"; decode "$challenge"; } > "$dir/message"
+    openssl dgst -sha256 -sign "$dir/private.pem" -out "$dir/signature" "$dir/message"
+    printf '%s\n' "$challenge" "$rp" packed
+    wrap_authdata "$dir/authdata"
+    cat "$dir/id"
+    encode "$dir/signature"
+    [[ $mode != make-fails-after-output ]] || exit 7
+}
+
+get_assertion() {
+    local challenge rp id dir signing_key flags='\x05'
+    IFS= read -r challenge
+    IFS= read -r rp
+    IFS= read -r id
+    printf '%s\n' "$challenge" >> "$FAKE_STATE/challenges"
+    dir=$FAKE_STATE/device/$rp
+    [[ -f $dir/id && $(cat "$dir/id") == "$id" ]] || exit 1
+    if [[ $mode == replay ]]; then cat "$FAKE_STATE/last.assertion"; return; fi
+    signing_key=$dir/private.pem
+    case $mode in
+        wrong-key) signing_key=$FAKE_STATE/other.pem ;;
+        no-touch) flags='\x04' ;;
+        no-pin) flags='\x01' ;;
+        no-flags) flags='\x00' ;;
+    esac
+    {
+        if [[ $mode == wrong-rp-hash ]]; then
+            printf '%s' different.invalid
+        else
+            printf '%s' "$rp"
+        fi | openssl dgst -sha256 -binary
+        printf '%b' "$flags"
+        printf '\x00\x00\x00\x01'
+    } > "$dir/authdata"
+    { cat "$dir/authdata"; decode "$challenge"; } > "$dir/message"
+    openssl dgst -sha256 -sign "$signing_key" -out "$dir/signature" "$dir/message"
+    {
+        printf '%s\n' "$challenge"
+        if [[ $mode == wrong-rp-echo ]]; then printf '%s\n' different.invalid; else printf '%s\n' "$rp"; fi
+        wrap_authdata "$dir/authdata"
+        encode "$dir/signature"
+        if [[ $mode == extra-output ]]; then printf 'unexpected\n'; fi
+    } > "$FAKE_STATE/last.assertion"
+    cat "$FAKE_STATE/last.assertion"
+    [[ $mode != get-fails-after-output ]] || exit 7
+}
+
+case $tool in
+    fido2-cred)
+        case $1 in
+            -M) make_credential ;;
+            -V) exec "$REAL_FIDO2_CRED" "$@" ;;
+            *) exit 1 ;;
+        esac ;;
+    fido2-assert)
+        case $1 in
+            -G) get_assertion ;;
+            -V) exec "$REAL_FIDO2_ASSERT" "$@" ;;
+            *) exit 1 ;;
+        esac ;;
+    fido2-token)
+        case $1 in
+            -L)
+                if [[ $# == 1 ]]; then
+                    [[ $mode != no-device ]] || exit 0
+                    printf '/dev/fake-key: vendor=0x1050, product=0x0407 (Test authenticator)\n'
+                    if [[ $mode == many-devices ]]; then
+                        printf '/dev/other-key: vendor=0x1050, product=0x0407 (Second authenticator)\n'
+                    fi
+                else
+                    printf '00: example example.bash-yubikey.invalid\n'
+                fi ;;
+            -D)
+                [[ $mode != delete-fails ]] || exit 7
+                for id_file in "$FAKE_STATE/device/"*/id; do
+                    if [[ $(cat "$id_file") == "$3" ]]; then rm "$id_file"; exit 0; fi
+                done
+                exit 1 ;;
+            *) exit 1 ;;
+        esac ;;
+    *) exit 1 ;;
+esac

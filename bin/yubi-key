@@ -1,0 +1,252 @@
+#!/usr/bin/env bash
+# Named, resident FIDO2 credentials using the libfido2 command-line tools.
+set -euo pipefail
+umask 077
+export LC_ALL=C
+
+store=${YUBIKEY_STORE:-${XDG_DATA_HOME:-$HOME/.local/share}/yubikey}
+device=${YUBIKEY_DEVICE:-}
+staging=
+
+cleanup() {
+    local status=$?
+    trap - EXIT
+    if [[ -n $staging ]]; then rm -rf -- "$staging"; fi
+    # The public interface has exactly two outcomes, including tool errors.
+    if (( status != 0 )); then exit 1; fi
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+die() { printf 'yubi-key: %s\n' "$*" >&2; exit 1; }
+note() { printf 'yubi-key: %s\n' "$*" >&2; }
+
+usage() {
+    cat <<'EOF'
+Usage: yubi-key [--device PATH] [--store DIRECTORY] COMMAND [ARGUMENTS]
+
+  create NAME        Create a resident credential; save its public record.
+  check NAME         Require PIN + touch; exit 0 if verified, otherwise 1.
+  list               List locally registered names (no device needed).
+  show NAME          Print the credential ID and PEM public key.
+  delete NAME        Verify PIN + touch, then delete from device and store.
+  forget NAME        Remove only the local record.
+  devices            List connected authenticators.
+  on-device [RP_ID]  List resident relying parties, or credentials for RP_ID.
+  help               Show this help.
+
+Names: 1–48 lowercase letters, digits or hyphens; start/end with a letter/digit.
+Creation uses the default es256 algorithm, resident storage and credProtect=3.
+The existing FIDO2 PIN is entered directly into libfido2's terminal prompt.
+
+Defaults:
+  Device: YUBIKEY_DEVICE, or automatic selection if exactly one is connected.
+  Store:  YUBIKEY_STORE, or ${XDG_DATA_HOME:-$HOME/.local/share}/yubikey
+EOF
+}
+
+need() {
+    local tool
+    for tool in "$@"; do
+        command -v "$tool" >/dev/null || die "Missing command: $tool"
+    done
+}
+
+valid_name() {
+    [[ $1 =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ && ${#1} -le 48 ]] ||
+        die 'Use a name of 1–48 lowercase letters/digits/hyphens, starting and ending with a letter/digit.'
+}
+
+require_tty() {
+    if ! ( : </dev/tty ) 2>/dev/null; then
+        die 'A controlling terminal is required for the security-key PIN prompt.'
+    fi
+}
+
+select_device() {
+    local listing line
+    local -a devices=()
+    [[ -z $device ]] || return 0
+    need fido2-token
+    listing=$(fido2-token -L) || die 'Could not enumerate authenticators.'
+    while IFS= read -r line; do
+        [[ $line == *': '* ]] && devices+=("${line%%: *}")
+    done < <(printf '%s\n' "$listing")
+    case ${#devices[@]} in
+        0) die 'No authenticator found. Connect the YubiKey and check USB access permissions.' ;;
+        1) device=${devices[0]} ;;
+        *) die 'Multiple authenticators found. Use --device PATH (see: yubi-key devices).' ;;
+    esac
+}
+
+# Serialize modifications to the local trust store. Checks only read the store.
+lock_store() {
+    need flock
+    mkdir -p -- "$store"
+    exec {store_lock}>"$store/.lock"
+    flock -x "$store_lock"
+}
+
+load_record() {
+    local name=$1 file
+    valid_name "$name"
+    record=$store/$name
+    [[ -d $record && ! -L $record ]] || die "No local record for '$name'."
+    for file in cred rp-id; do
+        [[ -f $record/$file && ! -L $record/$file ]] || die "Invalid record: $record/$file"
+    done
+    rp=$(cat -- "$record/rp-id")
+    [[ -n $rp && $rp != *$'\n'* && $rp != *$'\r'* ]] || die 'Invalid relying-party ID.'
+    IFS= read -r credential_id < "$record/cred" || die 'Missing credential ID.'
+    [[ $credential_id =~ ^[A-Za-z0-9+/]+={0,2}$ ]] || die 'Invalid credential ID.'
+}
+
+random_value() {
+    # 32 random bytes, encoded as one line; command substitution removes the LF.
+    openssl rand -base64 32
+}
+
+create_key() {
+    local name=$1 rp challenge user_id raw verified
+    local -a lines=()
+    valid_name "$name"
+    need fido2-cred openssl mktemp
+    lock_store
+    [[ ! -e $store/$name && ! -L $store/$name ]] || die "Name '$name' already exists."
+    select_device
+    require_tty
+
+    rp=$name.bash-yubikey.invalid
+    challenge=$(random_value)
+    user_id=$(random_value)
+    # Prepare the destination before allocating a slot on the device.
+    staging=$(mktemp -d "$store/.new.XXXXXXXX")
+    note "Creating '$name' on $device. Enter your FIDO2 PIN and touch the key when it flashes."
+    raw=$(printf '%s\n' "$challenge" "$rp" "$name" "$user_id" |
+        fido2-cred -M -v -r -c 3 "$device") ||
+        die "Creation failed. If interrupted after enrollment, inspect '$rp' in Yubico Authenticator."
+
+    mapfile -t lines < <(printf '%s\n' "$raw")
+    [[ ${lines[0]:-} == "$challenge" && ${lines[1]:-} == "$rp" ]] ||
+        die "Registration response does not match the request. Inspect '$rp' on the device."
+    verified=$(printf '%s\n' "$raw" | fido2-cred -V -v -c 3) ||
+        die "Registration verification failed. A credential may already exist for '$rp' on the device."
+    [[ -n $verified ]] || die 'Verifier returned an empty public record.'
+
+    # Never use libfido2's -o: older versions do not truncate existing files.
+    printf '%s\n' "$verified" > "$staging/cred"
+    printf '%s\n' "$rp" > "$staging/rp-id"
+    mv -T -- "$staging" "$store/$name"
+    staging=
+    note "Created '$name'; public record: $store/$name"
+}
+
+check_key() {
+    local name=$1 challenge assertion
+    local -a lines=()
+    load_record "$name"
+    need fido2-assert openssl
+    select_device
+    require_tty
+    challenge=$(random_value)
+    note "Checking '$name'. Enter your FIDO2 PIN and touch the key when it flashes."
+
+    # Resident credentials ALSO accept an explicit credential ID. Selecting it
+    # avoids the multiple-assertion output of discovery (-r), without changing
+    # how the credential is stored on the key.
+    assertion=$(printf '%s\n' "$challenge" "$rp" "$credential_id" |
+        fido2-assert -G -v -p "$device") || die "Could not obtain an assertion for '$name'."
+
+    mapfile -t lines < <(printf '%s\n' "$assertion")
+    [[ ${#lines[@]} == 4 ]] || die 'Expected exactly one four-line assertion.'
+    [[ ${lines[0]} == "$challenge" && ${lines[1]} == "$rp" ]] ||
+        die 'Assertion does not match this fresh challenge and relying-party ID.'
+
+    # -V alone checks the signature, but does NOT require signed presence and
+    # verification flags. Require both here, as well as in the request above.
+    printf '%s\n' "$assertion" | fido2-assert -V -v -p "$record/cred" ||
+        die "Signature/PIN/touch verification failed for '$name'."
+}
+
+delete_key() {
+    local name=$1
+    valid_name "$name"
+    need fido2-token
+    lock_store
+    check_key "$name"
+    note 'Deleting the device credential; libfido2 will ask for the PIN again.'
+    fido2-token -D -i "$credential_id" "$device" ||
+        die 'Device deletion failed; the local public record has been kept.'
+    rm -- "$record/cred" "$record/rp-id"
+    rmdir -- "$record"
+    note "Deleted '$name' from device and local store."
+}
+
+forget_key() {
+    local name=$1
+    valid_name "$name"
+    lock_store
+    load_record "$name"
+    rm -- "$record/cred" "$record/rp-id"
+    rmdir -- "$record"
+    note "Forgot '$name' locally; its resident credential is still on the device."
+}
+
+list_keys() {
+    local path
+    [[ -d $store ]] || return 0
+    for path in "$store"/*; do
+        if [[ -d $path && ! -L $path && -f $path/cred && -f $path/rp-id ]]; then
+            printf '%s\n' "${path##*/}"
+        fi
+    done
+}
+
+on_device() {
+    need fido2-token
+    select_device
+    require_tty
+    if (( $# == 0 )); then
+        fido2-token -L -r "$device"
+    else
+        fido2-token -L -k "$1" "$device"
+    fi
+}
+
+while (( $# )); do
+    case $1 in
+        --device|--store)
+            (( $# >= 2 )) && [[ -n $2 ]] || die "$1 needs a value."
+            if [[ $1 == --device ]]; then device=$2; else store=$2; fi
+            shift 2 ;;
+        --help|-h) usage; exit 0 ;;
+        --) shift; break ;;
+        -*) die "Unknown option: $1" ;;
+        *) break ;;
+    esac
+done
+
+command=${1:-help}
+if (( $# )); then shift; fi
+case $command in
+    create|check|show|delete|forget)
+        (( $# == 1 )) || die "Usage: yubi-key $command NAME"
+        case $command in
+            create) create_key "$1" ;;
+            check) check_key "$1" ;;
+            show) load_record "$1"; cat -- "$record/cred" ;;
+            delete) delete_key "$1" ;;
+            forget) forget_key "$1" ;;
+        esac ;;
+    list|devices|help)
+        (( $# == 0 )) || die "Unexpected arguments for '$command'."
+        case $command in
+            list) list_keys ;;
+            devices) need fido2-token; fido2-token -L ;;
+            help) usage ;;
+        esac ;;
+    on-device)
+        (( $# <= 1 )) || die 'Usage: yubi-key on-device [RP_ID]'
+        on_device "$@" ;;
+    *) die "Unknown command: $command (see: yubi-key help)" ;;
+esac

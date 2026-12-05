@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Convenience entry point: yubi-check NAME. Configuration uses environment vars.
+set -euo pipefail
+exec "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/yubi-key" check "$@"
